@@ -1,0 +1,24 @@
+# nuScenes 实验所需的额外依赖（在已有 requirements.txt 的基础上）
+# 用法: pip install -r requirements_nuscenes.txt
+
+# nuScenes 官方 SDK
+nuscenes-devkit>=1.1.11
+
+# 四元数处理（nuScenes-devkit 的依赖，但显式列出）
+pyquaternion>=0.9.9
+
+# 可视化依赖
+matplotlib>=3.7.0
+scipy>=1.10.0
+
+# 3D 点云 GLB 导出（可选，用于 --save_glb）
+trimesh>=4.0.0
+
+# 进度条
+tqdm>=4.65.0
+
+# 图像处理（推理脚本中用于 resize）
+opencv-python>=4.7.0
+
+# HuggingFace Hub（用于下载权重）
+huggingface_hub>=0.21.0
