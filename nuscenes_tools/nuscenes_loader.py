@@ -3,7 +3,6 @@
 # 处理 nuScenes 数据集，提供图像序列、GT 相机位姿、LiDAR 稀疏深度图
 
 import os
-from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -13,7 +12,6 @@ from PIL import Image
 # nuScenes 需要 nuscenes-devkit，用时再导入（避免未安装时报错）
 try:
     from nuscenes.nuscenes import NuScenes
-    from nuscenes.utils.geometry_utils import view_points
     from pyquaternion import Quaternion
     NUSCENES_AVAILABLE = True
 except ImportError:
@@ -309,6 +307,61 @@ def get_lidar_depth_sequence(
         depth_maps.append((depth_map, valid_mask))
 
     return depth_maps
+
+
+def resize_intrinsics(
+    intrinsics: np.ndarray,
+    image_paths: list[str],
+    image_size_hw: tuple[int, int],
+) -> np.ndarray:
+    """Scale camera intrinsics to match the preprocessed image size."""
+    target_h, target_w = image_size_hw
+    scaled = intrinsics.copy().astype(np.float32)
+
+    for i, image_path in enumerate(image_paths):
+        with Image.open(image_path) as img:
+            orig_w, orig_h = img.size
+
+        sx = target_w / float(orig_w)
+        sy = target_h / float(orig_h)
+        scaled[i, 0, 0] *= sx
+        scaled[i, 0, 2] *= sx
+        scaled[i, 1, 1] *= sy
+        scaled[i, 1, 2] *= sy
+
+    return scaled
+
+
+def relative_extrinsics_to_first(extrinsics: np.ndarray) -> np.ndarray:
+    """Convert absolute camera-from-world extrinsics to frame-0-relative extrinsics."""
+    count = extrinsics.shape[0]
+    extrinsics_4x4 = np.tile(np.eye(4, dtype=np.float64), (count, 1, 1))
+    extrinsics_4x4[:, :3, :4] = extrinsics.astype(np.float64)
+    rel = extrinsics_4x4 @ np.linalg.inv(extrinsics_4x4[0])
+    return rel[:, :3, :4].astype(np.float32)
+
+
+def resize_depth_sequence(
+    depth_sequence: list[tuple[np.ndarray, np.ndarray]],
+    image_size_hw: tuple[int, int],
+    max_frames: int | None = None,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Resize sparse depth maps and masks to a model input size."""
+    import cv2
+
+    target_h, target_w = image_size_hw
+    depth_maps = []
+    masks = []
+
+    for i, (depth, mask) in enumerate(depth_sequence):
+        if max_frames is not None and i >= max_frames:
+            break
+        depth_maps.append(cv2.resize(depth, (target_w, target_h), interpolation=cv2.INTER_NEAREST))
+        masks.append(
+            cv2.resize(mask.astype(np.uint8), (target_w, target_h), interpolation=cv2.INTER_NEAREST).astype(bool)
+        )
+
+    return depth_maps, masks
 
 
 def pose_enc_from_gt(extrinsics: np.ndarray, intrinsics: np.ndarray, image_size_hw: tuple) -> torch.Tensor:

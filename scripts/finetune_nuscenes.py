@@ -6,8 +6,9 @@ VGGT-Omega 在 nuScenes 数据集上的微调脚本
     L = λcam * L_cam + λdepth * L_depth
     λcam=5.0, λdepth=1.0（论文预训练值，nuScenes 微调沿用）
 
-    L_cam：对 9D pose encoding 的 Smooth L1 loss（含 t, q, fov）
-    L_depth：confidence-weighted log-scale L1（仅在 LiDAR 有效点处计算）
+    L_cam：对 9D pose encoding 的 L1 loss（含 t, q, fov）
+    L_depth：log-scale L1（仅在 LiDAR 有效点处计算，微调默认不使用 confidence weighting）
+    L_distill：frozen base dense depth distillation，用于保护稠密深度先验
 
 GT 归一化（来自论文附录 A.1）：
     将所有量转到第一帧相机坐标系，再除以所有 3D 点到原点的平均距离，
@@ -17,8 +18,7 @@ GT 归一化（来自论文附录 A.1）：
     随机矩形遮挡：高/宽从 [32, 128] 均匀采样，概率 0.05，遮挡区域置黑。
 
 训练策略：
-    阶段1：冻结 DINOv3 backbone，只训练 Aggregator + Heads
-    阶段2：解冻 backbone，以更小学习率端到端微调
+    默认只训练 CameraHead + DenseHead，并用 frozen base 约束 dense depth 不坍塌
     优化器：AdamW + CosineAnnealingLR
     梯度裁剪：max_norm=1.0（论文 A.1）
 
@@ -26,9 +26,9 @@ GT 归一化（来自论文附录 A.1）：
     python scripts/finetune_nuscenes.py \\
         --checkpoint checkpoints/vggt_omega_1b_512.pt \\
         --dataroot /data/nuscenes \\
-        --version v1.0-mini \\
+        --version v1.0-trainval \\
         --output_dir checkpoints/finetuned_nuscenes \\
-        --epochs 20 \\
+        --epochs 3 \\
         --batch_size 1 \\
         --lr 1e-4 \\
         --num_frames 10 \\
@@ -51,17 +51,27 @@ from torch.utils.data import Dataset, DataLoader
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+try:
+    from torch.utils.tensorboard import SummaryWriter
+    TENSORBOARD_AVAILABLE = True
+except ImportError:
+    TENSORBOARD_AVAILABLE = False
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from vggt_omega.models import VGGTOmega
 from vggt_omega.utils.load_fn import load_and_preprocess_images
-from vggt_omega.utils.pose_enc import extri_intri_to_pose_encoding, encoding_to_camera
+from vggt_omega.utils.pose_enc import encoding_to_camera
 
 from nuscenes_tools import (
     load_nuscenes,
     get_scene_names,
     load_scene_sequence,
     get_lidar_depth_sequence,
+    resize_depth_sequence,
+    resize_intrinsics,
+    relative_extrinsics_to_first,
+    pose_enc_from_gt,
     compute_pose_metrics,
     compute_depth_metrics_batch,
     print_metrics_table,
@@ -130,11 +140,17 @@ class NuScenesVGGTDataset(Dataset):
 
         # 转换 GT 位姿为 VGGT-Ω 的 9D pose encoding
         image_size_hw = images.shape[-2:]
-        gt_pose_enc = _compute_gt_pose_enc(
-            seq["extrinsics"],
+        resized_intrinsics = resize_intrinsics(
             seq["intrinsics"],
+            seq["image_paths"],
             image_size_hw,
-        )  # (N, 9)
+        )
+        relative_extrinsics = relative_extrinsics_to_first(seq["extrinsics"])
+        gt_pose_enc = pose_enc_from_gt(
+            relative_extrinsics,
+            resized_intrinsics,
+            image_size_hw,
+        )[0]  # (N, 9)
 
         # 加载 LiDAR 稀疏深度
         lidar_result = get_lidar_depth_sequence(
@@ -144,25 +160,22 @@ class NuScenesVGGTDataset(Dataset):
             frame_stride=self.frame_stride,
         )
 
-        # 将稀疏深度 resize 到图像分辨率
-        import cv2
-        H, W = image_size_hw
-        gt_depths = []
-        gt_depth_masks = []
-        for gt_d, gt_mask in lidar_result[:seq["num_frames"]]:
-            gt_d_r = cv2.resize(gt_d, (W, H), interpolation=cv2.INTER_NEAREST)
-            gt_m_r = cv2.resize(
-                gt_mask.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST
-            ).astype(bool)
-            gt_depths.append(gt_d_r)
-            gt_depth_masks.append(gt_m_r)
+        gt_depths, gt_depth_masks = resize_depth_sequence(
+            lidar_result,
+            image_size_hw,
+            max_frames=seq["num_frames"],
+        )
 
         gt_depth = torch.from_numpy(np.stack(gt_depths, axis=0)).float()       # (N, H, W)
         gt_depth_mask = torch.from_numpy(np.stack(gt_depth_masks, axis=0))     # (N, H, W) bool
 
         # ── GT 归一化（论文 A.1）──
         # 将平移和深度缩放到单位空间：除以所有 3D 点到第一帧相机原点的平均距离
-        scale = _compute_gt_scale(seq["extrinsics"], gt_depth.numpy(), gt_depth_mask.numpy())
+        scale = _compute_gt_scale(
+            relative_extrinsics, resized_intrinsics,
+            gt_depth.numpy(), gt_depth_mask.numpy()
+        )
+        gt_depth_raw = gt_depth.clone()
         gt_depth = gt_depth / scale          # 缩放深度
         gt_pose_enc = _scale_pose_enc(gt_pose_enc, scale)  # 缩放平移部分
 
@@ -173,46 +186,78 @@ class NuScenesVGGTDataset(Dataset):
             "images": images,                   # (N, 3, H, W)
             "gt_pose_enc": gt_pose_enc,         # (N, 9) 已归一化
             "gt_depth": gt_depth,               # (N, H, W) 已归一化
+            "gt_depth_raw": gt_depth_raw,       # (N, H, W) 米制 LiDAR 深度，用于诊断
             "gt_depth_mask": gt_depth_mask,     # (N, H, W) bool
+            "gt_scale": torch.tensor(scale, dtype=torch.float32),
+            "eval_extrinsics": torch.from_numpy(seq["extrinsics"]).float(),
+            "eval_lidar_depth": torch.from_numpy(np.stack(gt_depths, axis=0)).float(),
+            "eval_lidar_mask": torch.from_numpy(np.stack(gt_depth_masks, axis=0)),
             "scene_name": scene_name,
         }
 
-
-def _compute_gt_pose_enc(
-    extrinsics: np.ndarray,   # (N, 3, 4)
+def _compute_gt_scale(
+    extrinsics: np.ndarray,   # (N, 3, 4) world-to-cam
     intrinsics: np.ndarray,   # (N, 3, 3)
-    image_size_hw: tuple,
-) -> torch.Tensor:
-    """将 GT 外参/内参转换为 VGGT-Ω 的 9D pose encoding。"""
-    N = extrinsics.shape[0]
-    E = torch.from_numpy(extrinsics).float()  # (N, 3, 4)
-    K = torch.from_numpy(intrinsics).float()  # (N, 3, 3)
-
-    # 补全为 4x4
-    E_4x4 = torch.zeros(1, N, 4, 4)
-    E_4x4[0, :, :3, :4] = E
-    E_4x4[0, :, 3, 3] = 1.0
-
-    K_batch = K.unsqueeze(0)  # (1, N, 3, 3)
-
-    pose_enc = extri_intri_to_pose_encoding(E_4x4, K_batch, image_size_hw)
-    return pose_enc[0]  # (N, 9)
-
-
-def _compute_gt_scale(extrinsics: np.ndarray, gt_depth: np.ndarray, gt_depth_mask: np.ndarray) -> float:
+    gt_depth: np.ndarray,     # (N, H, W)
+    gt_depth_mask: np.ndarray, # (N, H, W) bool
+    trim_percentile: tuple[float, float] = (5.0, 95.0),
+) -> float:
     """
     计算 GT 归一化尺度（论文附录 A.1）。
 
-    将所有量转到第一帧相机坐标系，计算所有有效 3D 点到原点的平均距离。
-    该值用于缩放深度图和平移向量，使场景归一化到单位空间。
+    将所有帧的 LiDAR 点反投影到各自相机坐标系，
+    再通过外参矩阵全部变换到 frame 0 坐标系，
+    计算这些点到 frame 0 原点的平均距离。
     """
-    # 取第一帧的深度图（在第一帧相机坐标系下，Z 即为深度）
-    valid = gt_depth_mask[0] & (gt_depth[0] > 0)
-    if valid.sum() == 0:
+    N, H, W = gt_depth.shape
+
+    # frame 0 的 world-to-cam0 变换（4x4）
+    E0 = np.eye(4)
+    E0[:3, :4] = extrinsics[0]
+
+    all_distances = []
+
+    for i in range(N):
+        valid = gt_depth_mask[i] & (gt_depth[i] > 0)
+        n_valid = valid.sum()
+        if n_valid == 0:
+            continue
+
+        d = gt_depth[i][valid]              # (M,)
+        ys, xs = np.where(valid)            # 像素坐标
+
+        # 反投影到 cam_i 坐标系
+        K_i = intrinsics[i]
+        fx, fy = K_i[0, 0], K_i[1, 1]
+        cx, cy = K_i[0, 2], K_i[1, 2]
+        x3d = (xs - cx) / fx * d
+        y3d = (ys - cy) / fy * d
+        z3d = d
+        pts_cami = np.stack([x3d, y3d, z3d, np.ones_like(d)], axis=1)  # (M, 4)
+
+        # cam_i → world → cam_0
+        E_i = np.eye(4)
+        E_i[:3, :4] = extrinsics[i]
+        T_i_to_0 = E0 @ np.linalg.inv(E_i)  # (4, 4)
+
+        pts_cam0 = (T_i_to_0[:3, :] @ pts_cami.T).T  # (M, 3)
+        distances = np.linalg.norm(pts_cam0, axis=1)   # (M,)
+        all_distances.append(distances)
+
+    if len(all_distances) == 0:
         return 1.0
-    # 第一帧相机坐标系下：点到原点距离约等于深度值（正前方）
-    mean_dist = float(gt_depth[0][valid].mean())
-    return max(mean_dist, 1e-3)
+
+    distances = np.concatenate(all_distances, axis=0)
+    distances = distances[np.isfinite(distances) & (distances > 0)]
+    if distances.size == 0:
+        return 1.0
+
+    lo, hi = np.percentile(distances, trim_percentile)
+    trimmed = distances[(distances >= lo) & (distances <= hi)]
+    if trimmed.size > 0:
+        distances = trimmed
+
+    return max(float(np.mean(distances)), 1e-3)
 
 
 def _scale_pose_enc(pose_enc: torch.Tensor, scale: float) -> torch.Tensor:
@@ -259,10 +304,10 @@ def pose_loss(
 
     9D pose encoding 格式：[tx, ty, tz, qw, qx, qy, qz, fov_h, fov_w]
 
-    损失策略（参考 VGGT 论文和 DUSt3R 家族）：
-    - Translation (0:3)：Smooth L1 (Huber) Loss
+    损失策略（参考 VGGT-Ω 论文）：
+    - Translation (0:3)：L1 Loss
     - Quaternion (3:7)：需要归一化后再算 L1（quaternion 有双重覆盖，取最短路径）
-    - FoV (7:9)：Smooth L1 Loss
+    - FoV (7:9)：L1 Loss
 
     注意：以第一帧为参考（第一帧的 loss 设为 0）
     """
@@ -284,10 +329,10 @@ def pose_loss(
     dot = (pred_q * gt_q).sum(dim=-1, keepdim=True)  # (..., 1)
     gt_q = torch.where(dot < 0, -gt_q, gt_q)
 
-    # 计算各部分的 Smooth L1 Loss（从第 1 帧开始，第 0 帧是参考帧）
-    t_loss = F.smooth_l1_loss(pred_t[:, 1:], gt_t[:, 1:])
-    q_loss = F.smooth_l1_loss(pred_q[:, 1:], gt_q[:, 1:])
-    fov_loss = F.smooth_l1_loss(pred_fov, gt_fov)  # 所有帧都有 FoV
+    # 计算各部分的 L1 Loss（从第 1 帧开始，第 0 帧是参考帧）
+    t_loss = F.l1_loss(pred_t[:, 1:], gt_t[:, 1:])
+    q_loss = F.l1_loss(pred_q[:, 1:], gt_q[:, 1:])
+    fov_loss = F.l1_loss(pred_fov, gt_fov)  # 所有帧都有 FoV
 
     total = t_loss + q_loss + fov_loss
 
@@ -304,7 +349,7 @@ def depth_loss(
     gt_depth: torch.Tensor,        # (B, N, H, W) GT 稀疏深度
     gt_depth_mask: torch.Tensor,   # (B, N, H, W) bool 有效掩码
     pred_conf: torch.Tensor = None, # (B, N, H, W) 置信度（可选）
-    min_depth: float = 0.1,
+    min_depth: float = 1e-4,
 ) -> dict[str, torch.Tensor]:
     """
     计算深度估计损失（Log-scale L1 with LiDAR sparse supervision）。
@@ -317,14 +362,19 @@ def depth_loss(
     # pred_depth 形状: (B, N, H, W, 1) -> (B, N, H, W)
     pred = pred_depth[..., 0]
 
-    # 有效点掩码：LiDAR 有效 + 深度合理
-    valid = gt_depth_mask & (gt_depth > min_depth) & (pred > min_depth)
+    # 有效点掩码只由 GT LiDAR 点决定；不能因为预测过小就跳过监督。
+    valid = (
+        gt_depth_mask.bool()
+        & torch.isfinite(gt_depth)
+        & torch.isfinite(pred)
+        & (gt_depth > min_depth)
+    )
 
     if not valid.any():
-        dummy = torch.tensor(0.0, device=pred_depth.device, requires_grad=True)
+        dummy = pred.sum() * 0.0
         return {"depth_loss": dummy, "depth_log_l1": dummy}
 
-    pred_valid = pred[valid]
+    pred_valid = pred[valid].clamp_min(min_depth)
     gt_valid = gt_depth[valid]
 
     # Log-scale L1 Loss（等价于 scale-invariant depth error）
@@ -335,9 +385,9 @@ def depth_loss(
     # 置信度加权（如果提供）
     if pred_conf is not None:
         conf_valid = pred_conf[valid]
-        # Confidence-weighted Loss: L = conf * log_l1 - log(conf)
-        # 参考 DUSt3R 的置信度损失设计
-        conf_valid = conf_valid.clamp(min=1e-4)
+        # Confidence-weighted Loss can be unstable during small-domain fine-tuning.
+        # Keep confidence positive and bounded; the default fine-tuning path disables it.
+        conf_valid = conf_valid.clamp(min=1e-4, max=10.0)
         weighted_l1 = conf_valid * log_l1 - torch.log(conf_valid)
         d_loss = weighted_l1.mean()
     else:
@@ -349,16 +399,63 @@ def depth_loss(
     }
 
 
+def depth_distillation_loss(
+    pred_depth: torch.Tensor,       # (B, N, H, W, 1)
+    teacher_depth: torch.Tensor,    # (B, N, H, W, 1)
+    min_depth: float = 1e-4,
+) -> dict[str, torch.Tensor]:
+    """Dense base-model distillation to preserve relative depth structure."""
+    pred = pred_depth[..., 0].float().clamp_min(min_depth)
+    teacher = teacher_depth[..., 0].float().detach().clamp_min(min_depth)
+
+    if pred.shape[-2:] != teacher.shape[-2:]:
+        B, N, H, W = pred.shape
+        teacher = F.interpolate(
+            teacher.reshape(B * N, 1, teacher.shape[-2], teacher.shape[-1]),
+            size=(H, W),
+            mode="bilinear",
+            align_corners=False,
+        ).reshape(B, N, H, W)
+
+    valid = torch.isfinite(pred) & torch.isfinite(teacher)
+    if not valid.any():
+        dummy = pred.sum() * 0.0
+        return {
+            "distill_loss": dummy,
+            "distill_log_l1": dummy,
+            "distill_grad_l1": dummy,
+        }
+
+    log_pred = torch.log(pred)
+    log_teacher = torch.log(teacher)
+    log_l1 = torch.abs(log_pred[valid] - log_teacher[valid]).mean()
+
+    grad_x = torch.abs((log_pred[..., :, 1:] - log_pred[..., :, :-1]) -
+                       (log_teacher[..., :, 1:] - log_teacher[..., :, :-1])).mean()
+    grad_y = torch.abs((log_pred[..., 1:, :] - log_pred[..., :-1, :]) -
+                       (log_teacher[..., 1:, :] - log_teacher[..., :-1, :])).mean()
+    grad_l1 = 0.5 * (grad_x + grad_y)
+    total = log_l1 + 0.5 * grad_l1
+
+    return {
+        "distill_loss": total,
+        "distill_log_l1": log_l1.detach(),
+        "distill_grad_l1": grad_l1.detach(),
+    }
+
+
 def compute_total_loss(
     predictions: dict,
     gt_pose_enc: torch.Tensor,     # (B, N, 9)
     gt_depth: torch.Tensor,        # (B, N, H, W)
     gt_depth_mask: torch.Tensor,   # (B, N, H, W) bool
+    teacher_predictions: dict = None,
     pose_weight: float = 5.0,      # λcam=5.0（论文附录 A.1）
-    depth_weight: float = 1.0,     # λdepth=1.0（论文附录 A.1）
+    depth_weight: float = 0.05,    # 稀疏 LiDAR 监督权重，nuScenes 上需小于论文稠密监督权重
+    distill_weight: float = 1.0,   # frozen base dense depth distillation
     use_conf_weight: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """计算总损失：L = λcam * L_cam + λdepth * L_depth（论文公式 1）。"""
+    """计算总损失：pose + sparse LiDAR depth + dense base distillation。"""
     losses = {}
 
     # Camera Pose Loss
@@ -393,8 +490,32 @@ def compute_total_loss(
     d_losses = depth_loss(pred_depth_r, gt_depth, gt_depth_mask, conf_for_loss)
     losses.update(d_losses)
 
+    if teacher_predictions is not None:
+        teacher_depth = teacher_predictions["depth"]
+        if teacher_depth.shape[2:4] != pred_depth.shape[2:4]:
+            Bp, Np, Hp, Wp = pred_depth.shape[:4]
+            teacher_depth = F.interpolate(
+                teacher_depth.reshape(Bp * Np, 1, teacher_depth.shape[2], teacher_depth.shape[3]),
+                size=(Hp, Wp),
+                mode="bilinear",
+                align_corners=False,
+            ).reshape(Bp, Np, Hp, Wp, 1)
+        distill_losses = depth_distillation_loss(pred_depth, teacher_depth)
+    else:
+        dummy = pred_depth.sum() * 0.0
+        distill_losses = {
+            "distill_loss": dummy,
+            "distill_log_l1": dummy,
+            "distill_grad_l1": dummy,
+        }
+    losses.update(distill_losses)
+
     # 总损失
-    total = pose_weight * losses["pose_loss"] + depth_weight * losses["depth_loss"]
+    total = (
+        pose_weight * losses["pose_loss"]
+        + depth_weight * losses["depth_loss"]
+        + distill_weight * losses["distill_loss"]
+    )
     losses["total_loss"] = total
 
     return losses
@@ -404,14 +525,41 @@ def compute_total_loss(
 # 参数冻结控制
 # ============================================================
 
-def freeze_backbone(model: VGGTOmega):
-    """冻结 DINOv3 patch_embed（backbone）。"""
-    for name, param in model.named_parameters():
-        if "patch_embed" in name:
-            param.requires_grad_(False)
+def set_trainable_scope(model: VGGTOmega, scope: str):
+    """Set which part of the model is trainable for fine-tuning."""
+    if scope not in {"camera_head", "heads", "aggregator_heads", "all"}:
+        raise ValueError(f"Unsupported train scope: {scope}")
 
-    frozen = sum(p.numel() for p in model.parameters() if not p.requires_grad)
+    for param in model.parameters():
+        param.requires_grad_(False)
+
+    if scope == "camera_head":
+        modules = [model.camera_head]
+        for module in modules:
+            if module is None:
+                continue
+            for param in module.parameters():
+                param.requires_grad_(True)
+    elif scope == "heads":
+        modules = [model.camera_head, model.dense_head, model.text_alignment_head]
+        for module in modules:
+            if module is None:
+                continue
+            for param in module.parameters():
+                param.requires_grad_(True)
+    elif scope == "aggregator_heads":
+        for name, param in model.named_parameters():
+            if "patch_embed" not in name:
+                param.requires_grad_(True)
+    else:
+        for param in model.parameters():
+            param.requires_grad_(True)
+
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
+    frozen = total - trainable
+    print(f"训练范围: {scope}")
+    print(f"可训练参数: {trainable:,} / {total:,} ({100*trainable/total:.1f}%)")
     print(f"冻结参数: {frozen:,} / {total:,} ({100*frozen/total:.1f}%)")
 
 
@@ -432,15 +580,19 @@ def unfreeze_backbone(model: VGGTOmega, lr_scale: float = 0.1):
 
 def train_epoch(
     model: VGGTOmega,
+    teacher_model: VGGTOmega,
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: str,
     epoch: int,
     args: argparse.Namespace,
     scaler: torch.cuda.amp.GradScaler = None,
-) -> dict[str, float]:
+    writer=None,
+    global_step: int = 0,
+) -> tuple[dict[str, float], int]:
     """单个 epoch 的训练。"""
     model.train()
+    teacher_model.eval()
     total_losses = {}
     num_batches = 0
 
@@ -456,8 +608,12 @@ def train_epoch(
         if scaler is not None:
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 predictions = model(images)
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                teacher_predictions = teacher_model(images)
         else:
             predictions = model(images)
+            with torch.no_grad():
+                teacher_predictions = teacher_model(images)
 
         # 计算损失（在 float32 精度下）
         losses = compute_total_loss(
@@ -465,8 +621,10 @@ def train_epoch(
             gt_pose_enc,
             gt_depth,
             gt_depth_mask,
+            teacher_predictions=teacher_predictions,
             pose_weight=args.pose_weight,
             depth_weight=args.depth_weight,
+            distill_weight=args.distill_weight,
             use_conf_weight=args.use_conf_weight,
         )
 
@@ -489,6 +647,16 @@ def train_epoch(
             val = v.item() if isinstance(v, torch.Tensor) else v
             total_losses[k] = total_losses.get(k, 0.0) + val
         num_batches += 1
+        global_step += 1
+
+        # 逐步写入 TensorBoard
+        if writer is not None:
+            lr = optimizer.param_groups[0]["lr"]
+            writer.add_scalar("step/total_loss", total.item(), global_step)
+            writer.add_scalar("step/pose_loss",  losses["pose_loss"].item(), global_step)
+            writer.add_scalar("step/depth_loss", losses["depth_loss"].item(), global_step)
+            writer.add_scalar("step/distill_loss", losses["distill_loss"].item(), global_step)
+            writer.add_scalar("step/lr", lr, global_step)
 
         # 打印进度
         if batch_idx % 10 == 0:
@@ -498,10 +666,11 @@ def train_epoch(
                 f"Loss: {total.item():.4f} | "
                 f"Pose: {losses['pose_loss'].item():.4f} | "
                 f"Depth: {losses['depth_loss'].item():.4f} | "
+                f"Distill: {losses['distill_loss'].item():.4f} | "
                 f"LR: {lr:.2e}"
             )
 
-    return {k: v / max(num_batches, 1) for k, v in total_losses.items()}
+    return {k: v / max(num_batches, 1) for k, v in total_losses.items()}, global_step
 
 
 @torch.inference_mode()
@@ -518,8 +687,9 @@ def validate(
 
     for batch in dataloader:
         images = batch["images"].to(device)
-        gt_depth = batch["gt_depth"].numpy()
-        gt_depth_mask = batch["gt_depth_mask"].numpy()
+        gt_depth = batch["eval_lidar_depth"].numpy()
+        gt_depth_mask = batch["eval_lidar_mask"].numpy()
+        gt_extrinsics = batch["eval_extrinsics"].numpy()
 
         predictions = model(images)
         image_size_hw = predictions["images"].shape[-2:]
@@ -532,11 +702,7 @@ def validate(
                 image_size_hw,
             )
             pred_ext = extrinsics[0].cpu().numpy()  # (N, 3, 4)
-            # 注意: 验证集需要 GT extrinsics（存在 dataloader 中）
-            # 这里简化，通过 pose_enc 还原 GT extrinsics
-            gt_pe = batch["gt_pose_enc"][b].to(device).unsqueeze(0)  # (1, N, 9)
-            gt_ext, _ = encoding_to_camera(gt_pe, image_size_hw)
-            gt_ext = gt_ext[0].cpu().numpy()  # (N, 3, 4)
+            gt_ext = gt_extrinsics[b]  # (N, 3, 4), original nuScenes camera-from-world
 
             pm = compute_pose_metrics(pred_ext, gt_ext, scale_align=True)
             all_pose_metrics.append(pm)
@@ -561,6 +727,93 @@ def validate(
     return metrics
 
 
+def save_training_curves(history: dict, output_dir: str) -> None:
+    """Save train/validation curves as a PNG for quick experiment review."""
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("[提示] matplotlib 未安装，跳过训练曲线图保存。运行 pip install matplotlib 开启。")
+        return
+
+    train_history = history.get("train", [])
+    val_history = history.get("val", [])
+    if not train_history:
+        return
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+    fig.suptitle("VGGT-Omega nuScenes Fine-tuning Curves", fontsize=14)
+
+    train_epochs = [item["epoch"] for item in train_history]
+    ax = axes[0, 0]
+    for key, label in (
+        ("total_loss", "Total"),
+        ("pose_loss", "Pose"),
+        ("depth_loss", "Depth"),
+    ):
+        values = [item.get(key) for item in train_history]
+        if any(v is not None for v in values):
+            ax.plot(train_epochs, values, marker="o", label=label)
+    ax.set_title("Train Loss")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Loss")
+    ax.grid(True, alpha=0.25)
+    ax.legend()
+
+    val_epochs = [item["epoch"] for item in val_history]
+    ax = axes[0, 1]
+    for key, label in (
+        ("AbsRel", "AbsRel"),
+        ("RMSE", "RMSE"),
+        ("RMSE_log", "RMSE log"),
+    ):
+        values = [item.get(key) for item in val_history]
+        if val_history and any(v is not None for v in values):
+            ax.plot(val_epochs, values, marker="o", label=label)
+    ax.set_title("Validation Depth Error")
+    ax.set_xlabel("Epoch")
+    ax.grid(True, alpha=0.25)
+    ax.legend()
+
+    ax = axes[1, 0]
+    for key, label in (
+        ("Rot_Error_Mean", "Rot mean"),
+        ("Rot_Error_Median", "Rot median"),
+    ):
+        values = [item.get(key) for item in val_history]
+        if val_history and any(v is not None for v in values):
+            ax.plot(val_epochs, values, marker="o", label=label)
+    ax.set_title("Validation Rotation Error")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Degrees")
+    ax.grid(True, alpha=0.25)
+    ax.legend()
+
+    ax = axes[1, 1]
+    for key, label in (
+        ("Trans_Error_Mean", "Trans mean"),
+        ("Trans_Error_Median", "Trans median"),
+    ):
+        values = [item.get(key) for item in val_history]
+        if val_history and any(v is not None for v in values):
+            ax.plot(val_epochs, values, marker="o", label=label)
+    ax.set_title("Validation Translation Error")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Meters")
+    ax.grid(True, alpha=0.25)
+    ax.legend()
+
+    for ax in axes.flat:
+        if not ax.has_data():
+            ax.text(0.5, 0.5, "No data", ha="center", va="center", transform=ax.transAxes)
+            ax.set_axis_off()
+
+    curve_path = os.path.join(output_dir, "training_curves.png")
+    plt.tight_layout()
+    plt.savefig(curve_path, dpi=160, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  ✓ 训练曲线图: {curve_path}")
+
+
 # ============================================================
 # 主函数
 # ============================================================
@@ -577,7 +830,7 @@ def parse_args():
 
     # 数据
     parser.add_argument("--dataroot", type=str, required=True)
-    parser.add_argument("--version", type=str, default="v1.0-mini")
+    parser.add_argument("--version", type=str, default="v1.0-trainval")
     parser.add_argument("--camera", type=str, default="CAM_FRONT")
     parser.add_argument("--num_frames", type=int, default=10)
     parser.add_argument("--frame_stride", type=int, default=1)
@@ -585,33 +838,40 @@ def parse_args():
                         help="验证集比例")
 
     # 训练
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-4,
-                        help="Aggregator + Heads 的学习率")
+                        help="可训练参数的主学习率")
     parser.add_argument("--backbone_lr", type=float, default=1e-5,
                         help="解冻 backbone 后的学习率")
-    parser.add_argument("--unfreeze_epoch", type=int, default=10,
-                        help="在第几个 epoch 解冻 backbone（-1 表示始终冻结）")
-    parser.add_argument("--warmup_epochs", type=int, default=2)
+    parser.add_argument("--train_scope", type=str, default="heads",
+                        choices=["camera_head", "heads", "aggregator_heads", "all"],
+                        help="首轮训练范围：camera_head=只训相机头；heads=相机/深度头；aggregator_heads=冻结 patch_embed；all=全模型")
+    parser.add_argument("--unfreeze_epoch", type=int, default=-1,
+                        help="在第几个 epoch 解冻 backbone（-1 表示始终冻结，推荐先冻结微调）")
+    parser.add_argument("--warmup_epochs", type=int, default=1)
     parser.add_argument("--weight_decay", type=float, default=0.05)
     parser.add_argument("--use_amp", action="store_true", default=True,
                         help="使用混合精度训练（AMP）")
+    parser.add_argument("--no_amp", action="store_false", dest="use_amp",
+                        help="关闭混合精度训练，便于排查数值问题")
     parser.add_argument("--num_workers", type=int, default=4)
 
     # 损失权重（来自论文附录 A.1）
     parser.add_argument("--pose_weight", type=float, default=5.0,
                         help="λcam，论文值为 5.0")
-    parser.add_argument("--depth_weight", type=float, default=1.0,
-                        help="λdepth，论文值为 1.0")
-    parser.add_argument("--use_conf_weight", action="store_true", default=True,
-                        help="使用置信度加权深度 loss")
+    parser.add_argument("--depth_weight", type=float, default=0.05,
+                        help="稀疏 LiDAR depth loss 权重；nuScenes 稀疏监督默认使用小权重")
+    parser.add_argument("--distill_weight", type=float, default=1.0,
+                        help="frozen base dense depth distillation 权重，用于防止稠密深度坍塌")
+    parser.add_argument("--use_conf_weight", action="store_true", default=False,
+                        help="使用置信度加权深度 loss（微调默认关闭，论文建议小数据/新域先移除）")
 
     # 输出
     parser.add_argument("--output_dir", type=str, default="checkpoints/finetuned_nuscenes")
-    parser.add_argument("--eval_every", type=int, default=5,
+    parser.add_argument("--eval_every", type=int, default=1,
                         help="每隔多少个 epoch 做一次评估")
-    parser.add_argument("--save_every", type=int, default=5,
+    parser.add_argument("--save_every", type=int, default=1,
                         help="每隔多少个 epoch 保存一次 checkpoint")
 
     return parser.parse_args()
@@ -637,8 +897,12 @@ def main():
     print(f"GPU 数量: {args.num_gpus}")
     print(f"数据集: {args.dataroot} ({args.version})")
     print(f"Epochs: {args.epochs} | Batch: {args.batch_size} | LR: {args.lr}")
-    print(f"冻结策略: 前 {args.unfreeze_epoch} 个 epoch 冻结 DINOv3 backbone")
-    print(f"损失权重: pose={args.pose_weight}, depth={args.depth_weight}")
+    print(f"训练范围: {args.train_scope}")
+    if args.unfreeze_epoch > 0:
+        print(f"冻结策略: epoch {args.unfreeze_epoch} 前冻结 DINOv3 backbone，epoch {args.unfreeze_epoch} 开始解冻")
+    else:
+        print("冻结策略: 不额外解冻 backbone")
+    print(f"损失权重: pose={args.pose_weight}, depth={args.depth_weight}, distill={args.distill_weight}")
     print(f"============================================")
 
     # ── 加载模型 ──
@@ -652,28 +916,48 @@ def main():
     model.load_state_dict(state_dict)
     print(f"✓ 权重加载完成")
 
+    print(">> 加载 frozen base teacher（用于 dense depth distillation）...")
+    teacher_model = VGGTOmega().to(device).eval()
+    teacher_model.load_state_dict(state_dict)
+    for param in teacher_model.parameters():
+        param.requires_grad_(False)
+    print("✓ teacher 加载完成并冻结")
+
     # 多卡 DataParallel（简单实现，如需 DDP 可进一步改造）
     if args.num_gpus > 1 and device == "cuda":
         gpus = list(range(args.num_gpus))
         model = nn.DataParallel(model, device_ids=gpus)
+        teacher_model = nn.DataParallel(teacher_model, device_ids=gpus)
         print(f"✓ 使用 {args.num_gpus} 张 GPU: {gpus}")
 
-    # 阶段1：冻结 backbone
+    # 阶段1：设置首轮训练范围
     base_model = model.module if hasattr(model, "module") else model
-    freeze_backbone(base_model)
+    set_trainable_scope(base_model, args.train_scope)
 
     # ── 准备数据集 ──
     print("\n>> 准备数据集...")
     nusc = load_nuscenes(args.dataroot, args.version)
     all_scenes = get_scene_names(nusc)
 
-    # 划分 train/val
-    np.random.seed(42)
-    np.random.shuffle(all_scenes)
-    val_n = max(1, int(len(all_scenes) * args.val_ratio))
-    val_scenes = all_scenes[:val_n]
-    train_scenes = all_scenes[val_n:]
-    print(f"训练场景: {len(train_scenes)}, 验证场景: {len(val_scenes)}")
+
+    # 划分 train/val：优先使用 nuScenes 官方划分
+    all_scenes_set = set(all_scenes)
+    if args.version in ("v1.0-trainval", "v1.0-test"):
+        from nuscenes.utils.splits import create_splits_scenes
+        official_splits = create_splits_scenes()
+        # 取官方 split 中与本地数据集存在的场景（防止数据不完整时报错）
+        train_scenes = [s for s in official_splits["train"] if s in all_scenes_set]
+        val_scenes   = [s for s in official_splits["val"]   if s in all_scenes_set]
+        print(f"使用官方划分: 训练场景 {len(train_scenes)}, 验证场景 {len(val_scenes)}")
+    else:
+        # mini 版本没有官方 train/val split，使用随机划分
+        np.random.seed(42)
+        np.random.shuffle(all_scenes)
+        val_n = max(1, int(len(all_scenes) * args.val_ratio))
+        val_scenes   = all_scenes[:val_n]
+        train_scenes = all_scenes[val_n:]
+        print(f"使用随机划分 (mini): 训练场景 {len(train_scenes)}, 验证场景 {len(val_scenes)}")
+
 
     train_dataset = NuScenesVGGTDataset(
         nusc, train_scenes,
@@ -711,12 +995,31 @@ def main():
     optimizer = AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
     scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
+    # Warmup：线性从 0 → args.lr，防止 epoch 1 梯度过大导致剧烈波动
+    warmup_steps = args.warmup_epochs
+    def get_warmup_lr(epoch: int) -> float:
+        if warmup_steps > 0 and epoch <= warmup_steps:
+            return args.lr * epoch / warmup_steps
+        return None  # None 表示交给 scheduler 控制
+
     # 混合精度 scaler
     scaler = torch.cuda.amp.GradScaler() if (args.use_amp and device == "cuda") else None
+
+    # ── TensorBoard ──
+    writer = None
+    if TENSORBOARD_AVAILABLE:
+        tb_log_dir = os.path.join(args.output_dir, "runs")
+        writer = SummaryWriter(log_dir=tb_log_dir)
+        print(f"✓ TensorBoard 日志目录: {tb_log_dir}")
+        print(f"  查看方式: tensorboard --logdir {tb_log_dir} --port 6006")
+        print(f"  SSH 转发: ssh -L 6006:localhost:6006 用户名@服务器IP")
+    else:
+        print("[提示] tensorboard 未安装，跳过可视化。运行 pip install tensorboard 开启。")
 
     # ── 训练记录 ──
     best_abs_rel = float("inf")
     history = {"train": [], "val": []}
+    global_step = 0
 
     print("\n>> 开始训练...")
     for epoch in range(1, args.epochs + 1):
@@ -740,9 +1043,17 @@ def main():
         print(f"Epoch {epoch}/{args.epochs}")
         print(f"{'─'*60}")
 
+        # Warmup：手动调整学习率
+        warmup_lr = get_warmup_lr(epoch)
+        if warmup_lr is not None:
+            for pg in optimizer.param_groups:
+                pg["lr"] = warmup_lr
+            print(f"  [Warmup] epoch {epoch}/{warmup_steps}, LR = {warmup_lr:.2e}")
+
         # 训练
-        train_losses = train_epoch(
-            model, train_loader, optimizer, device, epoch, args, scaler
+        train_losses, global_step = train_epoch(
+            model, teacher_model, train_loader, optimizer, device, epoch, args, scaler,
+            writer=writer, global_step=global_step,
         )
         scheduler.step()
 
@@ -750,9 +1061,18 @@ def main():
         print(f"\n  训练完成: 耗时 {epoch_time:.1f}s")
         print(f"  平均损失: total={train_losses['total_loss']:.4f}, "
               f"pose={train_losses.get('pose_loss', 0):.4f}, "
-              f"depth={train_losses.get('depth_loss', 0):.4f}")
+              f"depth={train_losses.get('depth_loss', 0):.4f}, "
+              f"distill={train_losses.get('distill_loss', 0):.4f}")
 
         history["train"].append({"epoch": epoch, **train_losses})
+
+        # 写 epoch 级别指标到 TensorBoard
+        if writer is not None:
+            writer.add_scalar("epoch/train_total_loss", train_losses["total_loss"], epoch)
+            writer.add_scalar("epoch/train_pose_loss",  train_losses.get("pose_loss", 0), epoch)
+            writer.add_scalar("epoch/train_depth_loss", train_losses.get("depth_loss", 0), epoch)
+            writer.add_scalar("epoch/train_distill_loss", train_losses.get("distill_loss", 0), epoch)
+            writer.add_scalar("epoch/lr", optimizer.param_groups[0]["lr"], epoch)
 
         # 验证
         if epoch % args.eval_every == 0 or epoch == args.epochs:
@@ -760,6 +1080,11 @@ def main():
             val_metrics = validate(model, val_loader, device, args)
             print_metrics_table(val_metrics, title=f"Epoch {epoch} 验证结果")
             history["val"].append({"epoch": epoch, **val_metrics})
+
+            # 写验证指标到 TensorBoard
+            if writer is not None:
+                for metric_name, metric_val in val_metrics.items():
+                    writer.add_scalar(f"val/{metric_name}", metric_val, epoch)
 
             # 保存最佳模型（以 AbsRel 为准）
             abs_rel = val_metrics.get("AbsRel", float("inf"))
@@ -776,10 +1101,15 @@ def main():
             torch.save(base_model.state_dict(), ckpt_path)
             print(f"  ✓ 保存 checkpoint: {ckpt_path}")
 
+    # 关闭 TensorBoard writer
+    if writer is not None:
+        writer.close()
+
     # 保存训练历史
     history_path = os.path.join(args.output_dir, "training_history.json")
     with open(history_path, "w") as f:
         json.dump(history, f, indent=2, default=float)
+    save_training_curves(history, args.output_dir)
 
     print(f"\n{'='*60}")
     print(f"✓ 微调完成！")

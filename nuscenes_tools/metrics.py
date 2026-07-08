@@ -1,6 +1,6 @@
 # VGGT-Omega nuScenes 评估指标模块
 # 基于论文中使用的标准评估指标
-# 相机位姿: 旋转误差、平移误差、AUC
+# 相机位姿: 旋转误差、平移误差、阈值准确率
 # 深度估计: AbsRel、δ<1.25
 
 import numpy as np
@@ -48,31 +48,44 @@ def translation_error(t_pred: np.ndarray, t_gt: np.ndarray) -> float:
 def compute_pose_auc(rot_errors: list[float], trans_errors: list[float],
                      thresholds: list[tuple] = None) -> dict[str, float]:
     """
-    计算相机位姿 AUC 指标。
+    计算相机位姿阈值准确率。
 
-    AUC 衡量误差分布：对于给定阈值 (rot_thresh, trans_thresh)，
-    计算在该阈值内的预测比例，然后对阈值曲线求 AUC。
+    为兼容历史输出字段，指标名仍为 AUC@5/15/45；这里实际表示：
+    对于给定阈值 (rot_thresh, trans_thresh)，计算两个误差都在阈值内的预测比例。
 
     参数:
         rot_errors:   旋转误差列表（度）
-        trans_errors: 平移误差列表（米）
+        trans_errors: 平移误差列表（米，尺度对齐后）
         thresholds:   阈值列表，格式为 [(rot_deg, trans_m), ...]
-                      默认使用 AUC@5 (5°,5cm), AUC@15 (15°,15cm), AUC@45 (45°,45cm)
+                      默认使用驾驶场景合理阈值：
+                      AUC@5  (5°, 0.5m)
+                      AUC@15 (15°, 1.5m)
+                      AUC@45 (45°, 4.5m)
     返回:
         dict: {"AUC@5": val, "AUC@15": val, "AUC@45": val}
     """
     if thresholds is None:
-        # 使用标准的 AUC 阈值（度, 米）
-        # 注意：原始 VGGT 论文中 AUC 是针对 normalized 场景的
-        # 对于 nuScenes，平移单位是米
+        # 驾驶场景阈值：旋转(度) + 平移(米)
+        # 原始 VGGT 论文的 AUC 针对归一化静态场景（阈值为厘米级），
+        # nuScenes 相邻帧间车辆可移动 1-5 米，需要使用更合理的平移阈值。
         thresholds_deg = [5, 15, 45]
-        thresholds_m = [0.05, 0.15, 0.45]  # 5cm, 15cm, 45cm（用于相对 scale）
+        thresholds_m = [0.5, 1.5, 4.5]  # 0.5m, 1.5m, 4.5m
     else:
         thresholds_deg = [t[0] for t in thresholds]
         thresholds_m = [t[1] for t in thresholds]
 
-    rot_errors = np.array(rot_errors)
-    trans_errors = np.array(trans_errors)
+    rot_errors = np.array(rot_errors, dtype=np.float64)
+    trans_errors = np.array(trans_errors, dtype=np.float64)
+    if rot_errors.size == 0:
+        return {
+            "AUC@5": float("nan"),
+            "AUC@15": float("nan"),
+            "AUC@45": float("nan"),
+            "Rot_Error_Mean": float("nan"),
+            "Rot_Error_Median": float("nan"),
+            "Trans_Error_Mean": float("nan"),
+            "Trans_Error_Median": float("nan"),
+        }
 
     results = {}
     for deg, m in zip(thresholds_deg, thresholds_m):
@@ -287,6 +300,18 @@ def compute_depth_metrics_batch(
         m = compute_depth_metrics(pred, gt, mask, **kwargs)
         all_metrics.append(m)
 
+    if not all_metrics:
+        return {
+            "AbsRel": float("nan"),
+            "SqRel": float("nan"),
+            "RMSE": float("nan"),
+            "RMSE_log": float("nan"),
+            "d1": float("nan"),
+            "d2": float("nan"),
+            "d3": float("nan"),
+            "num_valid_points": float("nan"),
+        }
+
     # 对所有帧取平均（忽略 NaN）
     keys = all_metrics[0].keys()
     avg_metrics = {}
@@ -321,12 +346,27 @@ def print_metrics_table(metrics: dict, title: str = "评估结果"):
     depth_available = [k for k in depth_keys if k in metrics]
 
     if depth_available:
-        print("\n🗺️  深度估计指标:")
+        print("\n🗺️  深度估计指标（尺度对齐）:")
         print(f"  {'指标':<25} {'数值':>12}")
         print(f"  {'-'*40}")
         for k in depth_available:
             unit = "%" if k.startswith("d") else ""
             fmt = ".2f" if k.startswith("d") else ".4f"
             print(f"  {k:<25} {metrics[k]:>10{fmt}} {unit}")
+
+    raw_depth_keys = ["Raw_AbsRel", "Raw_SqRel", "Raw_RMSE", "Raw_RMSE_log", "Raw_d1", "Raw_d2", "Raw_d3"]
+    raw_depth_available = [k for k in raw_depth_keys if k in metrics]
+
+    if raw_depth_available:
+        print("\n🗺️  深度估计指标（未尺度对齐）:")
+        print(f"  {'指标':<25} {'数值':>12}")
+        print(f"  {'-'*40}")
+        for k in raw_depth_available:
+            unit = "%" if k.startswith("Raw_d") else ""
+            fmt = ".2f" if k.startswith("Raw_d") else ".4f"
+            print(f"  {k:<25} {metrics[k]:>10{fmt}} {unit}")
+
+    if "Depth_Align_Scale" in metrics:
+        print(f"\n  Depth_Align_Scale: {metrics['Depth_Align_Scale']:.4f}")
 
     print(f"{'='*60}\n")

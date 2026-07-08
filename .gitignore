@@ -1,18 +1,72 @@
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
+*$py.class
+
+# Python packaging
 *.egg-info/
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Test, lint, and type-check caches
+.coverage
+.coverage.*
+htmlcov/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-.venv/
-venv/
-build/
-dist/
+.pyre/
+.tox/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Local configuration
+.env
+.env.*
+*.local
+
+# Logs
+*.log
+logs/
+
+# Training / inference outputs
 outputs/
 demo_outputs/
+runs/
+wandb/
+tensorboard/
+lightning_logs/
+
+# Datasets and downloaded assets
+data/
+datasets/
+nuscenes/
+NuScenes/
+
+# Model weights and exported models
 checkpoints/
-skyseg.onnx
-skyseg.onnx.tmp
+*.ckpt
 *.pt
 *.pth
 *.safetensors
+*.onnx
+*.onnx.tmp
+skyseg.onnx
+skyseg.onnx.tmp
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
